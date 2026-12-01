@@ -1,0 +1,261 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import VramCalculator from '../components/VramCalculator.astro';
+import CalcExtras from '../components/CalcExtras.astro';
+import FAQAccordion from '../components/FAQAccordion.astro';
+import { getModelRows, GPU_TARGETS, fitFor, ASSUMED_RAM_GB, OS_RESERVED_RAM_GB } from '../lib/model-table';
+import { estimateForEngine } from '../lib/engine-math';
+import { getModelArch, nearestBucket } from '../lib/vram-math';
+
+// Published day (real day, never backdated). Change here only.
+const PUBLISHED = new Date('2026-12-01T00:00:00Z');
+
+// Every number on this page comes from the shared math (vram-math + engine-math)
+// through model-table.ts at build time. Nothing below is hand-typed data.
+const rows = await getModelRows();
+const pick = (slug: string) => {
+  const r = rows.find((x) => x.slug === slug);
+  if (!r || r.q4FileGb == null || r.total8kGb == null) throw new Error(`llm-hardware-calculator: missing model data for ${slug}`);
+  return r;
+};
+const m8 = pick('bartowski-meta-llama-3-1-8b-instruct-gguf');
+const m20 = pick('unsloth-gpt-oss-20b-gguf');
+const m24 = pick('unsloth-devstral-small-2507-gguf');
+const m30 = pick('unsloth-qwen3-coder-30b-a3b-instruct-gguf');
+const m32 = pick('bartowski-deepseek-r1-distill-qwen-32b-gguf');
+const m70 = pick('bartowski-meta-llama-3-1-70b-instruct-gguf');
+const tableRows = [
+  { label: 'Llama 3.1 8B', r: m8 },
+  { label: 'gpt-oss 20B (MoE)', r: m20 },
+  { label: 'Devstral Small 2507', r: m24 },
+  { label: 'Qwen3-Coder 30B-A3B (MoE)', r: m30 },
+  { label: 'DeepSeek R1 Distill Qwen 32B', r: m32 },
+  { label: 'Llama 3.1 70B', r: m70 },
+];
+
+const f1 = (n: number) => n.toFixed(1);
+const totalAt = (r: typeof m8, ctx: number, engine: 'llamacpp' | 'vllm' = 'llamacpp') => {
+  const arch = getModelArch(r.slug) ?? nearestBucket(r.paramsB, r.title);
+  if (!arch) throw new Error(`no arch for ${r.slug}`);
+  const e = estimateForEngine(r.q4FileGb as number, arch, ctx, engine);
+  return engine === 'vllm' ? e.requiredGpuGb : e.totalGb;
+};
+
+const t70 = { k8: totalAt(m70, 8192), k32: totalAt(m70, 32768), k128: totalAt(m70, 131072) };
+const t32 = { k8: totalAt(m32, 8192), k16: totalAt(m32, 16384), k32: totalAt(m32, 32768) };
+const vllm32 = totalAt(m32, 8192, 'vllm');
+const kv70at128 = estimateForEngine(m70.q4FileGb as number, (getModelArch(m70.slug) ?? nearestBucket(m70.paramsB, m70.title))!, 131072, 'llamacpp').kvGb;
+
+const vramTiers = [8, 16, 24, 32];
+const sizeGpus = GPU_TARGETS.filter((g) => ['4060ti', '3090', '5090', 'dual3090'].includes(g.key));
+const smallestGpu = (total: number) => sizeGpus.find((g) => fitFor(total, g) === 'fits') ?? null;
+
+// Hardware cards (tok/s etc.) read from the hardware collection, as labelled there.
+const hw = await getCollection('hardware');
+const cardSlugs = ['rtx-4060ti-16gb-inference', 'rtx-3090-24gb-inference', 'rtx-4090-24gb-inference', 'rtx-5090-32gb-inference', 'ryzen-9-7950x-cpu-inference', 'mac-mini-m4-16gb'];
+const cards = cardSlugs.map((s) => hw.find((e) => e.slug === s)).filter((e): e is NonNullable<typeof e> => !!e);
+
+const models = await getCollection('models');
+const checked = (models.map((m) => m.data.last_synced).sort().pop() ?? '').slice(0, 10);
+
+const fmtDate = (d: Date) => d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+const ram = ASSUMED_RAM_GB;
+const g32 = GPU_TARGETS.find((g) => g.key === '5090')!;
+const offload70on32 = fitFor(t70.k8, g32, ram) === 'offload';
+
+const faq = [
+  {
+    question: 'What hardware do I need to run a local LLM?',
+    answer: `Enough memory for the model weights plus the KV cache, with 10% on top. That total must fit in your GPU's VRAM to run fast. At Q4_K_M and 8K context, Llama 3.1 8B needs ${f1(m8.total8kGb as number)} GB and the 32B DeepSeek distill ${f1(t32.k8)} GB. If it does not fit, system RAM can take the rest, more slowly.`,
+  },
+  {
+    question: 'Can a 32GB GPU run a 70B model?',
+    answer: `Not fully on the GPU at Q4_K_M: Llama 3.1 70B needs ${f1(t70.k8)} GB at 8K context. ${offload70on32 ? `With ${ram} GB of system RAM it can run with CPU offloading, at lower speed.` : 'It would need CPU offloading and enough system RAM.'} Lower quantizations shrink the file but cost quality, and this calculator only models Q4_K_M and Q8_0.`,
+  },
+  {
+    question: 'When does system RAM matter for a local LLM?',
+    answer: `When the total is above your VRAM. The matchmaker allows offloading if the total fits within VRAM plus system RAM minus ${OS_RESERVED_RAM_GB} GB for the operating system. Offloaded layers run from system RAM, which is read much more slowly than VRAM, so speed drops. Fully on the GPU is always the fast case.`,
+  },
+  {
+    question: 'How does context length change VRAM?',
+    answer: `The KV cache grows with context. DeepSeek R1 Distill Qwen 32B needs ${f1(t32.k8)} GB at 8K but ${f1(t32.k16)} GB at 16K, which no longer fits a 24 GB card. Llama 3.1 70B goes from ${f1(t70.k8)} GB at 8K to ${f1(t70.k128)} GB at 128K.`,
+  },
+  {
+    question: 'How is VRAM calculated?',
+    answer: `Total VRAM = (weights + KV cache) x 1.10. Weights are the model file size. The KV cache depends on layers, KV heads, head size and context length. The 10% covers runtime overhead. vLLM reserves 90% of VRAM by default, so the GPU needs the total divided by 0.90. All figures are estimates.`,
+  },
+];
+
+const jsonLd: object[] = [
+  {
+    '@context': 'https://schema.org',
+    '@type': 'WebApplication',
+    name: 'LocalNodeOps Local LLM Hardware Calculator',
+    url: new URL('/llm-hardware-calculator', Astro.site).toString(),
+    description: 'Estimates the VRAM and system RAM a local language model needs from model, quantization, context length and engine, and checks it against common GPUs.',
+    applicationCategory: 'DeveloperApplication',
+    operatingSystem: 'Any (runs in a web browser)',
+    offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+    datePublished: PUBLISHED.toISOString(),
+    publisher: { '@id': new URL('/#organization', Astro.site).toString() },
+  },
+  {
+    '@context': 'https://schema.org',
+    '@type': 'FAQPage',
+    mainEntity: faq.map((i) => ({ '@type': 'Question', name: i.question, acceptedAnswer: { '@type': 'Answer', text: i.answer } })),
+  },
+];
+---
+
+<BaseLayout
+  title="Local LLM Hardware Calculator: GPU and RAM"
+  description="Free local LLM hardware calculator: pick a model, quantization and context length to see the VRAM and RAM it needs and which GPUs fit. No sign-up."
+  jsonLd={jsonLd}
+>
+  <section class="max-w-shell mx-auto px-md sm:px-lg pt-md sm:pt-lg pb-sm">
+    <h1 class="text-display-hero text-primary max-w-reading">Local LLM Hardware Calculator</h1>
+    <div class="callout mt-sm max-w-reading" role="note">
+      <p class="kicker m-0">Summary</p>
+      <p class="m-0 mt-xs">
+        Pick a model, quantization and context length and this local LLM hardware calculator shows the memory it needs.
+        At Q4_K_M and 8K context: Llama 3.1 8B needs <strong>{f1(m8.total8kGb as number)} GB</strong>,
+        DeepSeek R1 Distill Qwen 32B <strong>{f1(t32.k8)} GB</strong>, Llama 3.1 70B <strong>{f1(t70.k8)} GB</strong>.
+      </p>
+    </div>
+    <p class="text-body-md text-secondary max-w-reading mt-sm">
+      Published {fmtDate(PUBLISHED)} · File sizes checked against Hugging Face on {checked} · Free, no sign-up
+    </p>
+  </section>
+
+  <section class="max-w-shell mx-auto px-md sm:px-lg pb-xl">
+    <VramCalculator />
+    <CalcExtras />
+  </section>
+
+  <section class="max-w-shell mx-auto px-md sm:px-lg pb-2xl">
+    <div class="docs-content" style="max-width:68ch">
+      <p>
+        To run a local LLM you need memory for the model weights plus the KV cache, with about 10% on top. That total has to fit in your GPU's VRAM.
+        If it does not, the rest can spill into system RAM, at a lower speed. The calculator above gives the total for your model,
+        quantization and context length. Below: how the math works, the totals for common models, and how to size a GPU.
+      </p>
+
+      <h2 id="how-to-use">How to use this local LLM hardware calculator</h2>
+      <ol>
+        <li>Choose a model, or a generic size if yours is not listed.</li>
+        <li>Choose the quantization. Q4_K_M is the usual starting point.</li>
+        <li>Choose the context length. 8K is a sensible default for chat.</li>
+        <li>Read the total, then compare it with your VRAM. If it is higher, compare it with your VRAM plus RAM minus {OS_RESERVED_RAM_GB} GB.</li>
+      </ol>
+      <p>Not sure which model fits? The <a href="/matchmaker">GPU matchmaker</a> starts from your hardware instead. The 60-second version of this check is in <a href="/posts/can-my-pc-run-this-llm">Can My PC Run This LLM? A 5-Step Check</a>.</p>
+
+      <h2 id="vram-calculator-math">LLM VRAM calculator: how the math works</h2>
+      <p><strong>Total VRAM = (weights + KV cache) x 1.10</strong></p>
+      <ul>
+        <li><strong>Weights</strong> are the model file size, taken from Hugging Face where the file is synced.</li>
+        <li><strong>KV cache</strong> is the memory that holds the conversation. It grows with context length and is always an estimate (fp16, batch 1).</li>
+        <li><strong>1.10</strong> adds 10% for runtime overhead.</li>
+      </ul>
+      <p>
+        Worked example: Llama 3.1 8B at Q4_K_M has a {f1(m8.q4FileGb as number)} GB file. At 8K context the KV cache adds about {f1(m8.kv8kGb as number)} GB.
+        ({f1(m8.q4FileGb as number)} + {f1(m8.kv8kGb as number)}) x 1.10 = <strong>{f1(m8.total8kGb as number)} GB</strong>.
+        The full method is in <a href="/docs/vram-math-2026">VRAM Math: Sizing Hardware for Local LLMs</a> and on the <a href="/methodology">methodology page</a>.
+      </p>
+
+      <h2 id="vram-requirements-table">LLM VRAM requirements table</h2>
+      <p>Q4_K_M, 8K context, llama.cpp. All figures are estimates from the calculator, not measured on LocalNodeOps hardware.</p>
+      <div class="overflow-x-auto">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Q4_K_M file</th>
+              <th scope="col">Total at 8K</th>
+              {vramTiers.map((v) => <th scope="col">Fits {v} GB</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {tableRows.map(({ label, r }) => (
+              <tr>
+                <th scope="row">{label}</th>
+                <td>{f1(r.q4FileGb as number)} GB</td>
+                <td>{f1(r.total8kGb as number)} GB</td>
+                {vramTiers.map((v) => <td>{(r.total8kGb as number) <= v ? 'Yes' : 'No'}</td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p>For more sizes and quantizations, see <a href="/posts/how-much-vram-do-you-need-to-run-an-llm">How Much VRAM Do You Need to Run an LLM?</a> and the <a href="/models">model directory</a>.</p>
+
+      <h2 id="hardware-sizing">LLM hardware sizing: pick a GPU by model size</h2>
+      <p>The smallest reference card that holds each model fully in VRAM at Q4_K_M and 8K:</p>
+      <div class="overflow-x-auto">
+        <table>
+          <thead>
+            <tr><th scope="col">Model</th><th scope="col">Total at 8K</th><th scope="col">Smallest card that fits it fully</th></tr>
+          </thead>
+          <tbody>
+            {tableRows.map(({ label, r }) => {
+              const g = smallestGpu(r.total8kGb as number);
+              return (
+                <tr>
+                  <th scope="row">{label}</th>
+                  <td>{f1(r.total8kGb as number)} GB</td>
+                  <td>{g ? g.label : `None of these; needs offloading or more than ${sizeGpus[sizeGpus.length - 1].vramGb} GB`}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p>Speed is a separate question. These figures come from the hardware cards and are all labelled by source on each card:</p>
+      <div class="overflow-x-auto">
+        <table>
+          <thead>
+            <tr><th scope="col">Card</th><th scope="col">What the number is</th><th scope="col">Value</th><th scope="col">Label</th></tr>
+          </thead>
+          <tbody>
+            {cards.map((c) => (
+              <tr>
+                <th scope="row"><a href={`/hardware/${c.slug}`}>{c.data.title}</a></th>
+                <td>{c.data.metricLabel}</td>
+                <td>{c.data.metricValue}</td>
+                <td>{c.data.status === 'estimated' ? 'Estimated' : c.data.status === 'verified' ? 'Verified' : 'Community-reported'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="context-length">How context length changes VRAM</h2>
+      <p>The KV cache is the reason. Weights stay the same size; the cache grows with every token of context.</p>
+      <ul>
+        <li><strong>Llama 3.1 70B:</strong> {f1(t70.k8)} GB at 8K, {f1(t70.k32)} GB at 32K, {f1(t70.k128)} GB at 128K. At 128K the KV cache alone is {f1(kv70at128)} GB, more than the weights.</li>
+        <li><strong>DeepSeek R1 Distill Qwen 32B:</strong> {f1(t32.k8)} GB at 8K fits a 24 GB card. At 16K it needs {f1(t32.k16)} GB and does not.</li>
+      </ul>
+      <p>Why this catches people out is covered in <a href="/posts/why-your-24gb-vram-isnt-enough">When 24GB VRAM Isn't Enough for a 32B Model</a>.</p>
+
+      <h2 id="gpu-ram-context">LLM inference hardware calculator: GPU, RAM and context together</h2>
+      <p>Three limits decide the answer together:</p>
+      <ul>
+        <li><strong>VRAM:</strong> the total at or below your VRAM runs fully on the GPU. This is the fast case.</li>
+        <li><strong>System RAM:</strong> above your VRAM, the matchmaker treats a model as runnable with offloading if the total fits within VRAM plus RAM minus {OS_RESERVED_RAM_GB} GB. It is an estimate, and it runs slower. See <a href="/docs/cpu-offloading">CPU Offloading &amp; System RAM Utilization</a>.</li>
+        <li><strong>Context:</strong> longer context raises the total, so the same model can move from fits to offload.</li>
+      </ul>
+      <p>
+        Example with {ram} GB of RAM: Llama 3.1 70B at 8K needs {f1(t70.k8)} GB. A 24 GB card is below that, but 24 + ({ram} - {OS_RESERVED_RAM_GB}) = {24 + ram - OS_RESERVED_RAM_GB} GB is above it, so the model runs with offloading.
+        On vLLM the GPU needs the total divided by 0.90: the 32B model at 8K needs {f1(vllm32)} GB instead of {f1(t32.k8)} GB.
+        Basics behind these numbers: <a href="/posts/local-llm-running-requirements">Local LLM Running Requirements: RAM, VRAM and Storage</a>.
+      </p>
+    </div>
+
+    <FAQAccordion items={faq} title="Frequently asked questions" />
+
+    <div class="callout mt-lg max-w-reading">
+      <p class="kicker m-0">Next step</p>
+      <p class="m-0 mt-xs">Enter your model above, or open the <a href="/matchmaker">GPU matchmaker</a> to start from your VRAM and RAM. Free, no sign-up.</p>
+    </div>
+  </section>
+</BaseLayout>
