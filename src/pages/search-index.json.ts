@@ -13,6 +13,7 @@ export async function GET() {
   const items: { t: string; u: string; k: string }[] = [
     { t: 'VRAM calculator', u: '/hardware', k: 'Tool' },
     { t: 'GPU matchmaker: what can your GPU run?', u: '/matchmaker', k: 'Tool' },
+    { t: 'Local LLM hardware calculator', u: '/llm-hardware-calculator', k: 'Tool' },
     { t: 'Local AI builds', u: '/builds', k: 'Tool' },
     { t: 'Model directory', u: '/models', k: 'Models' },
     { t: 'Methodology', u: '/methodology', k: 'Page' },
